@@ -1,0 +1,16 @@
+__pycache__/
+*.py[cod]
+*$py.class
+*.log
+*.db
+*.db-shm
+*.db-wal
+*.duckdb
+*.duckdb.wal
+.pytest_cache/
+.venv/
+venv/
+dist/
+build/
+.DS_Store
+Thumbs.db

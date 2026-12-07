@@ -1,0 +1,1 @@
+var e=new Map,t=!1,n=()=>t;window.addEventListener(`storage`,n=>{let r=n.key?e.get(n.key):void 0;if(r){t=!0;try{r.persist.rehydrate()}finally{t=!1}}});function r(t){let n=t.persist.getOptions().name;n&&e.set(n,t)}export{n,r as t};

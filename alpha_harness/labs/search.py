@@ -1,0 +1,774 @@
+"""Search Lab: first- and second-degree Alphas over chosen datasets, searched for Sharpe.
+
+Every field is cleaned with ``ts_backfill`` first, carried as many days as its category
+needs (:data:`BACKFILL_BY_CATEGORY`). That is data cleaning, not a degree, and neither is the
+vector operator a VECTOR field needs before any other operator can read it. On that base
+``B`` the lab writes six shapes:
+
+    cs(B)    ts(B, d)    group(B, g)    cs(ts(B, d))    ts(ts(B, d), d)    group(ts(B, d), g)
+
+A run is a single-objective TPE study asked define-by-run, because the space is
+conditional: a lookback exists only where a time-series operator does, a vector operator
+only for a vector field, and a field only in a universe that has it. The first pass gives
+every field one trial, budget permitting; after that the sampler concentrates on what
+scores.
+"""
+
+import asyncio
+import json
+from dataclasses import dataclass, field
+from typing import TYPE_CHECKING, Any
+
+import structlog
+
+from ..brain.platform import DEFAULT_TRUNCATION, PV1_OPERATORS, SIMULATION_SLOTS
+from ..brain.schemas import SimulationRequest, SimulationSettings
+from ..catalog.queries import FieldFilter, Tuple4
+from .fastexpr import OperatorInfo, operator_table
+
+if TYPE_CHECKING:  # pragma: no cover
+    import random
+    from collections.abc import Sequence
+
+    from ..catalog.queries import CatalogQueries
+    from .params import SearchParams
+
+log = structlog.get_logger(__name__)
+
+BACKFILL = 21
+BACKFILL_BY_CATEGORY = {
+    "fundamental": 63,
+    "analyst": 63,
+    "earnings": 63,
+    "institutions": 63,
+    "insiders": 63,
+    "option": 5,
+}
+LOOKBACKS = (5, 21, 63, 126, 252)
+GROUPS = ("market", "sector", "industry", "subindustry")
+DECAYS = (0, 3, 5, 7, 10)
+TRUNCATION = DEFAULT_TRUNCATION
+NEUTRALIZATIONS = ("MARKET", "SECTOR", "INDUSTRY", "SUBINDUSTRY")
+MAX_CORES = SIMULATION_SLOTS
+MAX_SIMULATIONS = 100_000
+FAMILIES = ("cs", "ts", "group", "cs_ts", "ts_ts", "group_ts")
+POOL_LIMIT = 20_000
+
+SECOND_INPUT = {"ts": "d", "group": "group"}
+EXCLUDED = (
+    frozenset(
+        {
+            "ts_backfill",
+            "group_backfill",
+            "ts_count_nans",
+            "ts_step",
+            "hump",
+            "days_from_last_change",
+            "kth_element",
+            "ts_corr",
+            "ts_covariance",
+            "ts_regression",
+            "trade_when",
+            "vector_neut",
+            "regression_neut",
+            "vector_proj",
+            "regression_proj",
+            "vec_choose",
+            "group_cartesian_product",
+            "ts_arg_max",
+            "ts_arg_min",
+            "ts_product",
+            "ts_entropy",
+            "ts_moment",
+            "ts_skewness",
+            "ts_kurtosis",
+        }
+    )
+    | PV1_OPERATORS
+)
+
+
+@dataclass(frozen=True, slots=True)
+class Catalogue:
+    """The account's operators that fit each slot of a shape."""
+
+    cs: tuple[str, ...]
+    ts: tuple[str, ...]
+    group: tuple[str, ...]
+    vector: tuple[str, ...]
+    keywords: dict[str, str]
+
+
+def _kind(info: OperatorInfo) -> str | None:
+    category = info.category.lower().replace("-", " ").replace("_", " ")
+    if "vector" in category or info.name.startswith("vec_"):
+        return "vector"
+    if "group" in category or info.name.startswith("group_"):
+        return "group"
+    if "time series" in category or info.name.startswith("ts_"):
+        return "ts"
+    if "cross sectional" in category:
+        return "cs"
+    return None
+
+
+def catalogue(operators: list[dict[str, Any]]) -> Catalogue:
+    """Sort the account's operators into the slots a shape can use.
+
+    Arity comes from each operator's published definition: one input for cross-sectional
+    and vector operators, ``(x, d)`` for time-series, ``(x, group)`` for group operators.
+    Anything else, and the cleaning operators, never fill a slot.
+    """
+    slots: dict[str, list[str]] = {"cs": [], "ts": [], "group": [], "vector": []}
+    keywords: dict[str, str] = {}
+    for name, info in sorted(operator_table(operators, "REGULAR").items()):
+        kind = _kind(info)
+        if kind is None or name in EXCLUDED:
+            continue
+        inputs = 2 if kind in ("ts", "group") else 1
+        second = SECOND_INPUT.get(kind)
+        if (
+            info.required == inputs
+            and (info.maximum is None or info.maximum >= inputs)
+            and (second is None or info.inputs[1:2] == (second,))
+        ):
+            slots[kind].append(name)
+            if info.explicit:
+                keywords[name] = ", ".join(f"{key}={value}" for key, value in info.explicit)
+    return Catalogue(**{kind: tuple(names) for kind, names in slots.items()}, keywords=keywords)
+
+
+def families(cat: Catalogue) -> tuple[str, ...]:
+    """The shapes this account's operators can fill."""
+    has = {"cs": bool(cat.cs), "ts": bool(cat.ts), "group": bool(cat.group)}
+    needs = {
+        "cs": ("cs",),
+        "ts": ("ts",),
+        "group": ("group",),
+        "cs_ts": ("cs", "ts"),
+        "ts_ts": ("ts",),
+        "group_ts": ("group", "ts"),
+    }
+    return tuple(f for f in FAMILIES if all(has[n] for n in needs[f]))
+
+
+def base(
+    field_id: str,
+    vector_op: str | None = None,
+    backfill: int = BACKFILL,
+    options: str | None = None,
+) -> str:
+    """A field as every shape reads it: reduced to a matrix if it is a vector, then backfilled.
+    ``options`` are what the vector operator must be given by name."""
+    written = f", {options}" if options else ""
+    inner = f"{vector_op}({field_id}{written})" if vector_op else field_id
+    return f"ts_backfill({inner}, {backfill})"
+
+
+def render(
+    params: dict[str, Any], backfill: int = BACKFILL, keywords: dict[str, str] | None = None
+) -> str:
+    """The Fast Expression for one point of the search."""
+    written = keywords or {}
+    vector_op = params.get("vector_op")
+    b = base(params["field"], vector_op, backfill, written.get(vector_op) if vector_op else None)
+
+    def call(op: str, *inputs: object) -> str:
+        options = written.get(op)
+        return f"{op}({', '.join(map(str, inputs))}{', ' + options if options else ''})"
+
+    match params["family"]:
+        case "cs":
+            return call(params["cs"], b)
+        case "ts":
+            return call(params["ts"], b, params["d"])
+        case "group":
+            return call(params["group_op"], b, params["group"])
+        case "cs_ts":
+            return call(params["cs"], call(params["ts"], b, params["d"]))
+        case "ts_ts":
+            inner = call(params["ts"], b, params["d"])
+            return call(params["ts_outer"], inner, params["d_outer"])
+        case "group_ts":
+            return call(params["group_op"], call(params["ts"], b, params["d"]), params["group"])
+        case _:
+            raise ValueError(f"Unknown shape {params['family']!r}")
+
+
+def field_choices(space: dict[str, Any]) -> dict[str, tuple[str, ...]]:
+    """Per searched universe, the fields it has, in the pool's order.
+
+    Frozen with the task, so every ``field@universe`` slot keeps one distribution. A task
+    added before fields were paired with universes has no ``absent`` and offers them all.
+    Tuples, which Optuna keeps as given rather than copying for every trial it asks.
+    """
+    absent = space.get("absent") or {}
+    choices: dict[str, tuple[str, ...]] = {}
+    for universe in space["universes"]:
+        missing: set[str] = set(absent.get(universe) or ())
+        choices[universe] = tuple(f for f in space["fields"] if f not in missing)
+    return choices
+
+
+def slots(space: dict[str, Any]) -> dict[str, tuple[str, ...]]:
+    """Every field slot, by the name :func:`suggest` asks it under, with its choices."""
+    return {f"field@{universe}": choices for universe, choices in field_choices(space).items()}
+
+
+def coverage(space: dict[str, Any]) -> tuple[str, list[str]]:
+    """The parameter the first pass covers, and the fields it gives a trial each."""
+    return "field", list(space["fields"])
+
+
+def first_pass(space: dict[str, Any], field_id: str) -> dict[str, Any]:
+    """Fixed choices that try a field once, in the first universe that has it."""
+    absent = space.get("absent") or {}
+    universe = next(
+        (u for u in space["universes"] if field_id not in set[str](absent.get(u) or ())),
+        space["universes"][0],
+    )
+    return {"universe": universe, f"field@{universe}": field_id}
+
+
+def suggest(
+    trial: Any, space: dict[str, Any], choices: dict[str, tuple[str, ...]]
+) -> dict[str, Any]:
+    """One point, asked define-by-run: each choice exists only where its shape needs it.
+
+    Names are shared across shapes (``ts`` and ``d`` are the same slot in every shape that
+    has one), so each name keeps a single distribution for the whole run. Fields are the
+    exception, because BRAIN scopes them by universe: the universe is chosen first, then a
+    field from that universe's own slot, so a field is never paired with a universe that
+    lacks it.
+    """
+    fields: dict[str, str] = space["fields"]
+    universes = list(space["universes"])
+    universe = (
+        universes[0] if len(universes) == 1 else trial.suggest_categorical("universe", universes)
+    )
+    field_id = trial.suggest_categorical(f"field@{universe}", choices[universe])
+    params: dict[str, Any] = {"universe": universe, "field": field_id}
+    if fields[field_id] == "VECTOR":
+        params["vector_op"] = trial.suggest_categorical("vector_op", list(space["vector"]))
+    family = trial.suggest_categorical("family", list(space["families"]))
+    params["family"] = family
+    if family in ("cs", "cs_ts"):
+        params["cs"] = trial.suggest_categorical("cs", list(space["cs"]))
+    if family in ("ts", "cs_ts", "ts_ts", "group_ts"):
+        params["ts"] = trial.suggest_categorical("ts", list(space["ts"]))
+        params["d"] = trial.suggest_categorical("d", list(space["lookbacks"]))
+    if family == "ts_ts":
+        params["ts_outer"] = trial.suggest_categorical("ts_outer", list(space["ts"]))
+        params["d_outer"] = trial.suggest_categorical("d_outer", list(space["lookbacks"]))
+    if family in ("group", "group_ts"):
+        params["group_op"] = trial.suggest_categorical("group_op", list(space["group"]))
+        params["group"] = trial.suggest_categorical("group", list(space["groups"]))
+    neutralizations = list(space["neutralizations"])
+    params["neutralization"] = (
+        neutralizations[0]
+        if len(neutralizations) == 1
+        else trial.suggest_categorical("neutralization", neutralizations)
+    )
+    if decays := list(space.get("decays") or ()):
+        params["decay"] = (
+            decays[0] if len(decays) == 1 else trial.suggest_categorical("decay", decays)
+        )
+    return params
+
+
+class RandomTrial:
+    """Stands in for an Optuna trial, to draw example points without a study."""
+
+    def __init__(self, rng: random.Random) -> None:
+        self.rng = rng
+
+    def suggest_categorical(self, _name: str, choices: Sequence[Any]) -> Any:
+        return self.rng.choice(choices)
+
+
+def request_for(params: dict[str, Any], run: SearchParams) -> SimulationRequest:
+    return SimulationRequest(
+        settings=SimulationSettings(
+            region=run.region,
+            delay=run.delay,
+            universe=params["universe"],
+            neutralization=params["neutralization"],
+            decay=params.get("decay", run.decay),
+            truncation=TRUNCATION,
+        ),
+        regular=render(
+            params,
+            (run.space.get("backfill") or {}).get(params["field"], BACKFILL),
+            run.space.get("keywords"),
+        ),
+    )
+
+
+def identity_of(expression: str | None, settings: dict[str, Any] | None) -> tuple[str, str]:
+    """What makes two trials the same simulation: the expression and the settings."""
+    return expression or "", settings_identity(settings)
+
+
+def settings_identity(settings: dict[str, Any] | None) -> str:
+    """Settings as :func:`identity_of` compares them.
+
+    They go through the request model first: seeds keep the short dict stored with the Alpha
+    and children the full request, so compared raw a child identical to a seed looks new.
+    """
+    try:
+        normal = SimulationSettings.model_validate(settings or {}).model_dump(
+            by_alias=True, exclude_none=True
+        )
+    except ValueError:
+        normal = settings or {}
+    return json.dumps(normal, sort_keys=True, default=str)
+
+
+@dataclass(frozen=True, slots=True)
+class Pool:
+    fields: dict[str, str]
+    universes: tuple[str, ...]
+    absent: dict[str, list[str]]
+    vector_skipped: int
+    backfill: dict[str, int] = field(default_factory=dict[str, int])
+
+
+async def field_pool(
+    queries: CatalogQueries,
+    *,
+    region: str,
+    delay: int,
+    universes: list[str],
+    dataset_ids: list[str],
+    allow_vector: bool,
+    narrow: FieldFilter | None = None,
+) -> Pool:
+    """Fields of the chosen datasets, and which searched universes have each.
+
+    BRAIN scopes fields by universe, so a field missing from one universe is not dropped:
+    the search only pairs it with the universes that have it. Ordered by coverage in the
+    first universe, the chosen market's, so a capped first pass tries the most complete.
+
+    ``narrow`` is the Data Explorer's filter the datasets were chosen under: only fields it
+    shows are searched, read through the same query so the two can never disagree.
+    """
+    wanted = narrow.field_types if narrow and narrow.field_types else ("MATRIX", "VECTOR")
+    types = [t for t in ("MATRIX", "VECTOR") if t in wanted]
+    if not types:
+        return Pool({}, (), {}, 0)
+    wanted_page = (narrow or FieldFilter()).model_copy(
+        update={
+            "dataset_ids": list(dataset_ids),
+            "field_types": types,
+            "sort_by": "coverage",
+            "sort_desc": True,
+            "limit": POOL_LIMIT,
+            "offset": 0,
+        }
+    )
+    pages = await asyncio.gather(
+        *(
+            queries.fields(
+                Tuple4(region=region, delay=delay, universe=universe), wanted_page, counted=False
+            )
+            for universe in universes
+        )
+    )
+    found: dict[str, dict[str, str]] = {}
+    carry: dict[str, int] = {}
+    for universe, page in zip(universes, pages, strict=True):
+        rows = page.get("results") or []
+        if rows:
+            found[universe] = {str(r["field_id"]): str(r["field_type"]) for r in rows}
+        for r in rows:
+            if (days := BACKFILL_BY_CATEGORY.get(str(r.get("category_id")))) is not None:
+                carry[str(r["field_id"])] = days
+
+    fields: dict[str, str] = {}
+    for held in found.values():
+        for field_id, field_type in held.items():
+            fields.setdefault(field_id, field_type)
+    skipped = 0
+    if not allow_vector:
+        skipped = sum(1 for t in fields.values() if t == "VECTOR")
+        fields = {f: t for f, t in fields.items() if t != "VECTOR"}
+    kept = tuple(u for u, held in found.items() if any(f in held for f in fields))
+    absent = {u: [f for f in fields if f not in found[u]] for u in kept}
+    return Pool(
+        fields,
+        kept,
+        {u: ids for u, ids in absent.items() if ids},
+        skipped,
+        {f: days for f, days in carry.items() if f in fields},
+    )
+
+
+def draw(
+    trial: Any, run: SearchParams, choices: dict[str, tuple[str, ...]]
+) -> tuple[dict[str, Any], SimulationRequest | None]:
+    """One point of the search and the simulation it becomes (see ``labs.scheduler``)."""
+    params = suggest(trial, run.space, choices)
+    return params, request_for(params, run)
+
+
+def _search_polish_candidates(
+    expr: str,
+    src_settings: dict[str, Any],
+    issues: list[str],
+    run: SearchParams,
+    table: dict[str, Any],
+) -> list[tuple[str, dict[str, Any]]]:
+    """Build single-dataset expression and settings polish variants for a Search Lab near-miss."""
+    from .fastexpr import ParseError, data_fields, explicit, parse, render, validate
+
+    base = {k: v for k, v in (src_settings or {}).items() if k != "simulationMode"}
+    cur_u = str(base.get("universe") or "")
+    cur_n = str(base.get("neutralization") or "")
+    cur_d = int(base.get("decay") or 0)
+    universes = [str(u) for u in (run.space.get("universes") or ())]
+    neuts = [str(n) for n in (run.space.get("neutralizations") or ()) if n != "NONE"]
+
+    out: list[tuple[str, dict[str, Any]]] = []
+    if any(k in issues for k in ("HIGH_TURNOVER", "LOW_FITNESS")):
+        for d in (5, 10, 15):
+            if d > cur_d:
+                out.append((expr, {**base, "decay": d}))
+    if any(k in issues for k in ("LOW_SUB_UNIVERSE_SHARPE", "CONCENTRATED_WEIGHT", "LOW_SHARPE", "LOW_2Y_SHARPE")):
+        for u in universes:
+            if u != cur_u:
+                out.append((expr, {**base, "universe": u}))
+                if len(out) >= 4:
+                    break
+        for n in ("SUBINDUSTRY", "INDUSTRY", "SECTOR", "STATISTICAL", "MARKET"):
+            if n in neuts and n != cur_n:
+                out.append((expr, {**base, "neutralization": n}))
+                break
+
+    wrappers: list[str] = []
+    if any(k in issues for k in ("CONCENTRATED_WEIGHT", "LOW_SUB_UNIVERSE_SHARPE", "LOW_SHARPE")):
+        wrappers.append(f"rank(winsorize({expr}, std=3))")
+        if "subindustry" not in expr:
+            wrappers.append(f"group_rank({expr}, subindustry)")
+    if any(k in issues for k in ("HIGH_TURNOVER", "LOW_FITNESS", "LOW_2Y_SHARPE")):
+        wrappers.append(f"ts_decay_linear({expr}, 5)")
+        wrappers.append(f"rank(ts_decay_linear({expr}, 5))")
+
+    for w in wrappers:
+        if not table:
+            break
+        try:
+            tree = parse(w)
+        except ParseError:
+            continue
+        names = set(data_fields(tree, grouping=True))
+        if not validate(tree, table, names | {"industry", "subindustry"}):
+            canon = render(explicit(tree, table))
+            if canon != expr:
+                out.append((canon, base))
+    return out
+
+
+def _same_dataset_combo_candidates(
+    top_by_dataset: dict[str, list[tuple[str, str, dict[str, Any]]]],
+    run: SearchParams,
+    table: dict[str, Any],
+) -> list[tuple[str, dict[str, Any]]]:
+    """Synthesize 2-field Single-Dataset (ATOM) combinations from top distinct fields per dataset."""
+    from .fastexpr import ParseError, data_fields, explicit, parse, render, validate
+
+    if not table:
+        return []
+    universes = [str(u) for u in (run.space.get("universes") or ())]
+    neuts = [str(n) for n in (run.space.get("neutralizations") or ()) if n != "NONE"]
+    pref_univ = next((u for u in ("TOP1000", "TOP2000", "TOP3000", "TOP500") if u in universes), universes[0] if universes else "TOP3000")
+    pref_neut = next((n for n in ("SUBINDUSTRY", "INDUSTRY", "SECTOR", "STATISTICAL", "MARKET") if n in neuts), neuts[0] if neuts else "INDUSTRY")
+    out: list[tuple[str, dict[str, Any]]] = []
+    for entries in top_by_dataset.values():
+        if len(entries) < 2:
+            continue
+        # Pair distinct top fields within the exact same dataset
+        seen_fields: set[str] = set()
+        unique_entries: list[tuple[str, str, dict[str, Any]]] = []
+        for field_id, expr, st in entries:
+            if field_id not in seen_fields:
+                seen_fields.add(field_id)
+                unique_entries.append((field_id, expr, st))
+            if len(unique_entries) >= 6:
+                break
+        if len(unique_entries) < 2:
+            continue
+        for i in range(len(unique_entries)):
+            for j in range(i + 1, min(len(unique_entries), i + 3)):
+                _, expr_a, st_a = unique_entries[i]
+                _, expr_b, _ = unique_entries[j]
+                base_st = {
+                    **{k: v for k, v in (st_a or {}).items() if k != "simulationMode"},
+                    "universe": st_a.get("universe") or pref_univ,
+                    "neutralization": pref_neut,
+                    "decay": 5,
+                }
+                combos = [
+                    f"ts_decay_linear(rank({expr_a}) + rank({expr_b}), 5)",
+                    f"rank({expr_a}) + rank({expr_b})",
+                    f"rank({expr_a}) - rank({expr_b})",
+                    f"group_rank(ts_decay_linear(rank({expr_a}) + rank({expr_b}), 5), industry)",
+                ]
+                if "vector_neut" in table and "winsorize" in table:
+                    combos.append(f"rank(vector_neut(winsorize({expr_a}, std=3), winsorize({expr_b}, std=3)))")
+                if "ts_regression" in table and "ts_zscore" in table:
+                    combos.append(f"rank(ts_regression(ts_zscore({expr_a}, 63), ts_zscore({expr_b}, 63), 63, rettype=0))")
+                for raw in combos:
+                    try:
+                        tree = parse(raw)
+                    except ParseError:
+                        continue
+                    names = set(data_fields(tree, grouping=True))
+                    if not validate(tree, table, names | {"industry", "subindustry"}):
+                        out.append((render(explicit(tree, table)), base_st))
+                        if len(out) >= 36:
+                            return out
+    return out
+
+
+async def enqueue_search_polish(optimizer: Any, row: Any) -> int:
+    """Queue targeted single-dataset polish AND 2-field same-dataset combos for Search Lab."""
+    from sqlalchemy import func, select
+
+    from ..brain.platform import GROUPING_FIELDS, IGNORED_CHECKS
+    from ..db.models import Trial, TrialState
+    from ..vault.yields import ADVISORY_WARNING_CHECKS
+    from .fastexpr import ParseError, data_fields, parse
+    from .params import SearchParams, params_of
+
+    async with optimizer.db.session() as session:
+        candidates = list(
+            (
+                await session.scalars(
+                    select(Trial)
+                    .where(
+                        Trial.study_id == row.id,
+                        Trial.state == TrialState.COMPLETE,
+                        Trial.alpha_id.is_not(None),
+                        Trial.implausible.is_not(True),
+                        Trial.score >= 0.0,
+                        func.json_extract(Trial.params, "$.polishOf").is_(None),
+                        func.json_extract(Trial.params, "$.polishDone").is_(None),
+                    )
+                    .order_by(Trial.score.desc(), Trial.number)
+                    .limit(6)
+                )
+            ).all()
+        )
+        if not candidates:
+            return 0
+        for c in candidates:
+            c.params = {**(c.params or {}), "polishDone": True}
+
+        polish_budget = min(300, max(24, row.max_trials // 4))
+        existing_polish = (
+            await session.scalar(
+                select(func.count()).where(
+                    Trial.study_id == row.id,
+                    func.json_extract(Trial.params, "$.polishOf").is_not(None),
+                )
+            )
+        ) or 0
+        if existing_polish >= polish_budget:
+            await session.commit()
+            return 0
+
+        run = params_of(row, SearchParams)
+        meta = getattr(optimizer, "metadata", None)
+        operators = (await meta.cached_operators() or []) if meta is not None else []
+        table = operator_table(operators) if operators else {}
+
+        last_num = await session.scalar(
+            select(func.max(Trial.number)).where(Trial.study_id == row.id)
+        )
+        next_num = int(last_num or 0) + 1
+        existing_pairs = (
+            await session.execute(
+                select(Trial.expression, Trial.settings).where(
+                    Trial.study_id == row.id,
+                    Trial.expression.is_not(None),
+                )
+            )
+        ).all()
+        seen: set[tuple[str, str]] = {
+            identity_of(e, st or {}) for e, st in existing_pairs
+        }
+        added = 0
+        for c in candidates:
+            if existing_polish + added >= polish_budget:
+                break
+            res = c.result or {}
+            stats = res.get("stats") or {}
+            sharpe = float(stats.get("sharpe") or 0.0)
+            fitness = float(stats.get("fitness") or 0.0)
+            checks = res.get("checks") or []
+            failed = [
+                str(ch.get("name", "")).upper()
+                for ch in checks
+                if str(ch.get("result", "")).upper() in ("FAIL", "ERROR")
+                and str(ch.get("name", "")).upper() not in IGNORED_CHECKS
+            ]
+            warns = [
+                str(ch.get("name", "")).upper()
+                for ch in checks
+                if str(ch.get("result", "")).upper() == "WARNING"
+                and (n := str(ch.get("name", "")).upper()) not in IGNORED_CHECKS
+                and n not in ADVISORY_WARNING_CHECKS
+            ]
+            issues = [*failed, *[w for w in warns if w not in failed]]
+            if not c.expression or not (1 <= len(issues) <= 3) or sharpe < 1.15 or fitness < 0.40:
+                continue
+
+            variants = _search_polish_candidates(c.expression, c.settings or {}, issues, run, table)
+            src_count = 0
+            for cand_expr, cand_settings in variants:
+                if src_count >= 5 or existing_polish + added >= polish_budget:
+                    break
+                sig = identity_of(cand_expr, cand_settings)
+                if sig in seen:
+                    continue
+                seen.add(sig)
+                session.add(
+                    Trial(
+                        study_id=row.id,
+                        number=next_num,
+                        params={"polishOf": c.number},
+                        distributions={},
+                        expression=cand_expr,
+                        settings=cand_settings,
+                        state=TrialState.PRUNED,
+                        message="Waiting for cores.",
+                    )
+                )
+                next_num += 1
+                src_count += 1
+                added += 1
+
+        # Stage-2 Same-Dataset Combiner: combine top 2 distinct fields within the SAME dataset!
+        catalog = getattr(getattr(optimizer, "alphas", None), "catalog", None)
+        if catalog is not None and existing_polish + added < polish_budget and table:
+            top_seeds = list(
+                (
+                    await session.scalars(
+                        select(Trial)
+                        .where(
+                            Trial.study_id == row.id,
+                            Trial.state == TrialState.COMPLETE,
+                            Trial.implausible.is_not(True),
+                            Trial.score >= 0.85,
+                            func.json_extract(Trial.params, "$.polishOf").is_(None),
+                        )
+                        .order_by(Trial.score.desc())
+                        .limit(40)
+                    )
+                ).all()
+            )
+            seed_fields: dict[int, list[str]] = {}
+            all_f: set[str] = set()
+            for t in top_seeds:
+                if not t.expression:
+                    continue
+                try:
+                    used = [f for f in data_fields(parse(t.expression), grouping=True) if f not in GROUPING_FIELDS]
+                except ParseError:
+                    continue
+                if len(used) == 1:
+                    seed_fields[t.id] = used
+                    all_f.add(used[0])
+            if all_f:
+                marks = ", ".join("?" for _ in sorted(all_f))
+                frows = await catalog.query(
+                    f"SELECT field_id, dataset_id FROM data_field WHERE instrument_type = 'EQUITY' "  # noqa: S608
+                    f"AND region = ? AND delay = ? AND field_id IN ({marks}) AND dataset_id IS NOT NULL",
+                    [run.region, run.delay, *sorted(all_f)],
+                )
+                ds_of = {str(r["field_id"]): str(r["dataset_id"]) for r in frows}
+                by_ds: dict[str, list[tuple[str, str, dict[str, Any]]]] = {}
+                for t in top_seeds:
+                    if t.id not in seed_fields or not t.expression:
+                        continue
+                    fid = seed_fields[t.id][0]
+                    if ds := ds_of.get(fid):
+                        by_ds.setdefault(ds, []).append((fid, t.expression, t.settings or {}))
+                combo_cands = _same_dataset_combo_candidates(by_ds, run, table)
+                combo_added = 0
+                for cand_expr, cand_settings in combo_cands:
+                    if combo_added >= 12 or existing_polish + added >= polish_budget:
+                        break
+                    sig = identity_of(cand_expr, cand_settings)
+                    if sig in seen:
+                        continue
+                    seen.add(sig)
+                    session.add(
+                        Trial(
+                            study_id=row.id,
+                            number=next_num,
+                            params={"polishOf": -1},
+                            distributions={},
+                            expression=cand_expr,
+                            settings=cand_settings,
+                            state=TrialState.PRUNED,
+                            message="Waiting for cores.",
+                        )
+                    )
+                    next_num += 1
+                    combo_added += 1
+                    added += 1
+        await session.commit()
+        if added:
+            log.info("search.polish_queued", study_id=row.id, count=added)
+        return added
+
+
+if __name__ == "__main__":
+    import random
+    import sys
+
+    from .params import SearchParams
+
+    space: dict[str, Any] = {
+        "fields": {"close": "MATRIX"},
+        "families": ["cs"],
+        "cs": ["rank"],
+        "universes": ["TOP3000"],
+        "neutralizations": ["MARKET"],
+        "decays": [4, 12, 20],
+    }
+
+    def decays_sent(space: dict[str, Any], held: int = 0) -> set[int]:
+        run = SearchParams(region="USA", delay=1, decay=held, space=space)
+        drawn = [draw(RandomTrial(random.Random(n)), run, field_choices(space)) for n in range(40)]
+        return {request.settings.decay for _, request in drawn if request is not None}
+
+    before = {k: v for k, v in space.items() if k != "decays"}
+    vectors = catalogue(
+        [
+            {
+                "name": "vec_percentage",
+                "definition": "vec_percentage(x, percentage=0.5)",
+                "category": "Vector",
+            },
+            {"name": "vec_avg", "definition": "vec_avg(x)", "category": "Vector"},
+        ]
+    )
+
+    def reduced(op: str) -> str:
+        return render(
+            {"family": "cs", "cs": "rank", "field": "f", "vector_op": op}, 21, vectors.keywords
+        )
+
+    checks = {
+        "a vector operator is given the options BRAIN will not default": reduced("vec_percentage")
+        == "rank(ts_backfill(vec_percentage(f, percentage=0.5), 21))"
+        and reduced("vec_avg") == "rank(ts_backfill(vec_avg(f), 21))",
+        "several decays are searched": decays_sent(space) == {4, 12, 20},
+        "one decay is held": decays_sent({**space, "decays": [300]}) == {300},
+        "a task added before decays were searched holds its own": decays_sent(before, 5) == {5},
+    }
+    if failed := [name for name, ok in checks.items() if not ok]:
+        raise SystemExit(f"search self-check failed: {'; '.join(failed)}")
+    sys.stdout.write(f"{len(checks)} cases as expected\n")

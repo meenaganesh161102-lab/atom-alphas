@@ -1,0 +1,367 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <meta name="color-scheme" content="dark" />
+    <title>ATOM Alphas</title>
+    <link rel="icon" type="image/x-icon" href="/static/atom-alphas.ico" />
+    <link rel="stylesheet" href="/static/styles.css" />
+  </head>
+  <body>
+    <div class="shell">
+      <aside class="sidebar">
+        <div class="brand">
+          <div class="atom-mark" aria-hidden="true">⚛</div>
+          <div>
+            <div class="brand-name">ATOM Alphas</div>
+            <div class="brand-sub">Single-Dataset Studio</div>
+          </div>
+        </div>
+
+        <nav class="nav">
+          <button class="nav-btn active" data-tab="dashboard">Dashboard</button>
+          <button class="nav-btn" data-tab="passed">
+            Passed Alphas <span class="badge badge-pass" id="nav-passed-count">0</span>
+          </button>
+          <button class="nav-btn" data-tab="launch">New Atom Task</button>
+          <button class="nav-btn" data-tab="tasks">
+            Tasks <span class="badge" id="nav-running-count">0</span>
+          </button>
+          <button class="nav-btn" data-tab="settings">Settings & Sync</button>
+        </nav>
+
+        <div class="sidebar-foot">
+          <div class="rule-card">
+            <div class="rule-title">Strict Atom Gate</div>
+            <div class="rule-text">
+              • Single Dataset ONLY (no cross-dataset / PV mixing)<br />
+              • FULL simulation mode across all regions<br />
+              • Only Alphas with <b>100% PASS</b> on every IS metric &amp; correlation check appear in Passed
+            </div>
+          </div>
+        </div>
+      </aside>
+
+      <div class="main">
+        <header class="topbar">
+          <div class="cores-strip" id="cores-strip" title="Concurrent BRAIN simulation cores (1–8)">
+            <span class="muted">Cores</span>
+            <span class="core-pill">C1</span>
+            <span class="core-pill">C2</span>
+            <span class="core-pill">C3</span>
+            <span class="core-pill">C4</span>
+            <span class="core-pill">C5</span>
+            <span class="core-pill">C6</span>
+            <span class="core-pill">C7</span>
+            <span class="core-pill">C8</span>
+          </div>
+          <div class="top-right">
+            <span class="status-pill" id="brain-pill">Checking BRAIN…</span>
+          </div>
+        </header>
+
+        <main class="content">
+          <!-- DASHBOARD -->
+          <section class="tab-panel active" id="tab-dashboard">
+            <div class="page-head">
+              <div>
+                <h1>ATOM Alphas Overview</h1>
+                <p class="muted">Single-Dataset Regular Alphas · Strict All-Metrics Pass Enforcement across all BRAIN regions</p>
+              </div>
+              <div class="row gap">
+                <button class="btn" id="btn-quick-import">Import from Alpha Harness</button>
+                <button class="btn btn-primary" data-goto="launch">+ New Atom Task</button>
+              </div>
+            </div>
+
+            <div class="kpi-grid">
+              <div class="kpi-card">
+                <div class="kpi-label">PASSED ALL METRICS</div>
+                <div class="kpi-value green" id="kpi-passed">0</div>
+                <div class="kpi-hint">Single Data Set + All IS &amp; Corr PASS</div>
+              </div>
+              <div class="kpi-card">
+                <div class="kpi-label">CHECKING CORRELATIONS</div>
+                <div class="kpi-value blue" id="kpi-checking">0</div>
+                <div class="kpi-hint">All IS passed · verifying Self/Prod Corr</div>
+              </div>
+              <div class="kpi-card">
+                <div class="kpi-label">ACTIVE SIMULATIONS</div>
+                <div class="kpi-value" id="kpi-active">0</div>
+                <div class="kpi-hint" id="kpi-cores-hint">0 / 8 cores busy</div>
+              </div>
+              <div class="kpi-card">
+                <div class="kpi-label">RUNNING TASKS</div>
+                <div class="kpi-value" id="kpi-tasks">0</div>
+                <div class="kpi-hint">AI Discovery, Sweep &amp; Manual</div>
+              </div>
+            </div>
+
+            <div class="card">
+              <div class="card-head">
+                <h2>Latest Strictly Passed Atom Alphas</h2>
+                <button class="btn btn-sm" data-goto="passed">View All Passed →</button>
+              </div>
+              <div id="dash-passed-list" class="empty-note">No Atom Alphas have passed all metrics yet.</div>
+            </div>
+          </section>
+
+          <!-- PASSED ALPHAS -->
+          <section class="tab-panel" id="tab-passed">
+            <div class="page-head">
+              <div>
+                <h1>Passed Atom Alphas</h1>
+                <p class="muted">Strictly verified Single-Dataset Regular Alphas that passed every BRAIN metric &amp; correlation gate</p>
+              </div>
+              <div class="row gap">
+                <button class="btn" id="btn-refresh-passed">Refresh</button>
+                <a class="btn btn-primary" id="btn-export-csv" href="/api/passed-alphas/export.csv">Export CSV</a>
+              </div>
+            </div>
+
+            <div class="filter-bar card">
+              <div class="seg-group" id="verdict-tabs">
+                <button class="seg active" data-verdict="PASSED">Passed Only (<span id="cnt-PASSED">0</span>)</button>
+                <button class="seg" data-verdict="CHECKING">Checking Corr (<span id="cnt-CHECKING">0</span>)</button>
+                <button class="seg" data-verdict="FAILED">Failed (<span id="cnt-FAILED">0</span>)</button>
+                <button class="seg" data-verdict="ALL">All</button>
+              </div>
+              <select id="filter-region"><option value="">All Regions</option></select>
+              <select id="filter-delay">
+                <option value="">All Delays</option>
+                <option value="1">Delay 1</option>
+                <option value="0">Delay 0</option>
+              </select>
+              <input type="text" id="filter-search" placeholder="Search alpha id, dataset, expression…" />
+            </div>
+
+            <div class="card table-wrap">
+              <table>
+                <thead>
+                  <tr>
+                    <th>Alpha</th>
+                    <th>Market</th>
+                    <th>Dataset</th>
+                    <th class="num">Sharpe</th>
+                    <th class="num">2Y Sh</th>
+                    <th class="num">Fitness</th>
+                    <th class="num">Turnover</th>
+                    <th class="num">Returns</th>
+                    <th class="num">Self/Prod</th>
+                    <th>Verdict</th>
+                    <th>Expression &amp; Actions</th>
+                  </tr>
+                </thead>
+                <tbody id="passed-tbody"></tbody>
+              </table>
+            </div>
+          </section>
+
+          <!-- NEW ATOM TASK -->
+          <section class="tab-panel" id="tab-launch">
+            <div class="page-head">
+              <div>
+                <h1>New Atom Alpha Task</h1>
+                <p class="muted">Every expression uses strictly ONE dataset (+ grouping fields) across any BRAIN region</p>
+              </div>
+              <div class="row gap">
+                <button class="btn" id="btn-sync-market">Sync Selected Region/Market</button>
+              </div>
+            </div>
+
+            <form id="launch-form" class="card form-grid">
+              <div class="field-group span-2">
+                <label>Mode</label>
+                <div class="seg-group" id="mode-tabs">
+                  <button type="button" class="seg active" data-mode="ai">AI Atom Discovery (LLM)</button>
+                  <button type="button" class="seg" data-mode="sweep">Template Field Sweep</button>
+                  <button type="button" class="seg" data-mode="manual">Manual Expressions</button>
+                </div>
+              </div>
+
+              <div class="field-group">
+                <label for="f-region">Region (All Regions)</label>
+                <select id="f-region" required></select>
+              </div>
+              <div class="field-group">
+                <label for="f-delay">Delay</label>
+                <select id="f-delay">
+                  <option value="1">Delay 1 (D1)</option>
+                  <option value="0">Delay 0 (D0)</option>
+                </select>
+              </div>
+              <div class="field-group">
+                <label for="f-cores">Cores (1–8)</label>
+                <select id="f-cores">
+                  <option value="8" selected>8 cores (80 / batch)</option>
+                  <option value="6">6 cores</option>
+                  <option value="4">4 cores</option>
+                  <option value="2">2 cores</option>
+                  <option value="1">1 core</option>
+                </select>
+              </div>
+              <div class="field-group">
+                <label for="f-max-sims">Max Simulations</label>
+                <input id="f-max-sims" type="number" min="1" max="20000" value="500" />
+              </div>
+
+              <div class="field-group span-2">
+                <label>Universes <span class="muted">(multi-select)</span></label>
+                <div id="f-universes" class="chip-grid"></div>
+              </div>
+
+              <div class="field-group span-2">
+                <label>Neutralizations <span class="muted">(multi-select)</span></label>
+                <div id="f-neutralizations" class="chip-grid"></div>
+              </div>
+
+              <div class="field-group span-2">
+                <label>Target Single Datasets <span class="muted">(each Alpha uses strictly 1 dataset from this list)</span></label>
+                <div class="row gap">
+                  <input type="text" id="f-ds-search" placeholder="Filter datasets (e.g. fundamental, news, sentiment, model)…" />
+                  <button type="button" class="btn btn-sm" id="btn-reload-ds">Reload Datasets</button>
+                </div>
+                <div id="f-datasets" class="ds-grid"></div>
+              </div>
+
+              <div class="field-group span-2 mode-only" data-for="ai">
+                <div class="two-col">
+                  <div>
+                    <label for="f-model">LLM Model</label>
+                    <select id="f-model"></select>
+                  </div>
+                  <div>
+                    <label for="f-name">Task Name (optional)</label>
+                    <input type="text" id="f-name" placeholder="e.g. USA Fundamental Atom D1" />
+                  </div>
+                </div>
+                <label for="f-hypothesis" class="mt">Hypothesis / Direction (optional)</label>
+                <textarea id="f-hypothesis" rows="2" placeholder="Describe the signal hypothesis to explore within the chosen single dataset…"></textarea>
+              </div>
+
+              <div class="field-group span-2 mode-only hidden" data-for="sweep">
+                <label for="f-templates">Sweep Templates (one per line; use <code>$f</code> for each dataset field)</label>
+                <textarea id="f-templates" rows="4">group_rank(ts_backfill($f, 60), industry)
+rank(ts_zscore(ts_backfill($f, 60), 60))
+ts_decay_linear(rank(ts_delta(ts_backfill($f, 60), 20)), 5)</textarea>
+              </div>
+
+              <div class="field-group span-2 mode-only hidden" data-for="manual">
+                <label for="f-expressions">Fast Expressions (one per line; strictly checked against the selected single dataset)</label>
+                <textarea id="f-expressions" rows="5" placeholder="group_rank(ts_backfill(fnd17_..., 60), industry)"></textarea>
+              </div>
+
+              <div class="field-group">
+                <label for="f-trunc">Truncation</label>
+                <input id="f-trunc" type="number" step="0.01" min="0.01" max="0.2" value="0.08" />
+              </div>
+              <div class="field-group">
+                <label class="checkbox-label">
+                  <input type="checkbox" id="f-maxtrade" /> Enable Max Trade (ASI/JPN/HKG/TWN/KOR)
+                </label>
+              </div>
+
+              <div class="field-group span-2 row justify-between">
+                <span class="error-text" id="launch-error"></span>
+                <button type="submit" class="btn btn-primary">Launch Atom Task</button>
+              </div>
+            </form>
+          </section>
+
+          <!-- TASKS -->
+          <section class="tab-panel" id="tab-tasks">
+            <div class="page-head">
+              <div>
+                <h1>Atom Tasks</h1>
+                <p class="muted">Monitor simulation batches, strict offline Atom rejections, and Passed counts</p>
+              </div>
+              <button class="btn" id="btn-refresh-tasks">Refresh</button>
+            </div>
+            <div id="tasks-list" class="stack"></div>
+          </section>
+
+          <!-- SETTINGS & SYNC -->
+          <section class="tab-panel" id="tab-settings">
+            <div class="page-head">
+              <div>
+                <h1>Settings, Auth &amp; Multi-Region Sync</h1>
+                <p class="muted">Isolated storage in <code>~/.atom-alphas</code> · Never modifies Alpha Harness</p>
+              </div>
+            </div>
+
+            <div class="two-col">
+              <div class="card">
+                <h2>BRAIN Account</h2>
+                <p class="muted mb" id="auth-detail">Loading…</p>
+                <div class="row gap mb">
+                  <button class="btn btn-primary" id="btn-import-harness">Import BRAIN &amp; LLM Keys from Alpha Harness</button>
+                  <button class="btn" id="btn-logout">Sign Out</button>
+                </div>
+                <form id="login-form" class="stack">
+                  <input type="email" id="login-email" placeholder="BRAIN email" />
+                  <input type="password" id="login-pass" placeholder="BRAIN password" />
+                  <button type="submit" class="btn">Sign In Directly</button>
+                </form>
+              </div>
+
+              <div class="card">
+                <h2>Catalog Sync (All Regions)</h2>
+                <p class="muted mb">Download datasets &amp; data fields from BRAIN for any region/delay so Atom prompts and validators stay complete.</p>
+                <div class="row gap mb">
+                  <select id="sync-region">
+                    <option value="">ALL BRAIN Regions (Full Sync)</option>
+                    <option value="USA">USA</option>
+                    <option value="ASI">ASI</option>
+                    <option value="EUR">EUR</option>
+                    <option value="GLB">GLB</option>
+                    <option value="IND">IND</option>
+                    <option value="KOR">KOR</option>
+                    <option value="TWN">TWN</option>
+                    <option value="JPN">JPN</option>
+                    <option value="HKG">HKG</option>
+                    <option value="CHN">CHN</option>
+                    <option value="AMR">AMR</option>
+                  </select>
+                  <button class="btn btn-primary" id="btn-start-sync">Sync Catalog</button>
+                </div>
+                <div id="sync-scopes" class="small-list"></div>
+              </div>
+            </div>
+
+            <div class="card mt">
+              <h2>LLM Providers &amp; Keys</h2>
+              <div id="llm-info" class="small-list mb"></div>
+              <form id="key-form" class="row gap">
+                <select id="key-provider">
+                  <option value="nvidia">NVIDIA NIM</option>
+                  <option value="google">Google AI Studio</option>
+                  <option value="groq">Groq</option>
+                  <option value="openrouter">OpenRouter</option>
+                </select>
+                <input type="text" id="key-label" placeholder="Label" />
+                <input type="password" id="key-secret" placeholder="API Key" required />
+                <button type="submit" class="btn">Add Key</button>
+              </form>
+            </div>
+          </section>
+        </main>
+      </div>
+    </div>
+
+    <!-- ALPHA DETAIL MODAL -->
+    <div class="modal hidden" id="alpha-modal">
+      <div class="modal-backdrop"></div>
+      <div class="modal-card">
+        <div class="modal-head">
+          <h2 id="modal-title">Atom Alpha Detail</h2>
+          <button class="btn btn-sm" id="modal-close">Close</button>
+        </div>
+        <div id="modal-body" class="modal-body"></div>
+      </div>
+    </div>
+
+    <div class="toast-area" id="toast-area"></div>
+    <script src="/static/app.js"></script>
+  </body>
+</html>
